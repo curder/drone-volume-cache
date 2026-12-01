@@ -105,3 +105,35 @@ Should you want to clear the cache for a project, you can do so by including `[C
 
 ## Skipping Cache
 If you want to run a build without using cache, put `[NO CACHE]` in the commit message. Both the restoring and rebuilding of cache will be skipped. Your cache will remain intact.
+
+## Cache integrity, locking and atomic rebuilds
+
+The plugin never lets a build read a cache folder that is still being written:
+
+- **Completion marker** - a cache is only considered valid when it contains the
+  `.cache-complete` file at its root. `rebuild` writes the marker, and `restore`
+  treats a cache without it as empty. Caches produced by versions of the plugin
+  that predate the marker have no marker, so the first restore after upgrading is
+  a cold build. This is expected.
+- **Atomic rebuild** - `rebuild` copies every mounted path into
+  `<cache>/<cache path>.tmp.<build>.<pid>`, writes the marker, and only then swaps
+  the directory into place. If a copy fails, the previous cache is left untouched
+  and the temporary directory is removed.
+- **Per-key lock** - `restore` and `rebuild` take an exclusive, `mkdir` based lock
+  at `<cache>/.locks/<cache path>.lock` before touching the cache. When another
+  build holds the lock for the same cache key, the plugin waits up to 120 seconds.
+  If it still cannot acquire the lock, it logs a message and skips the cache
+  operation (fail open), so a stuck build never blocks the deployment.
+- **Concurrency** - thanks to the lock and the marker, two builds for the same key
+  either serialize or one skips; a partially written cache is never restored.
+
+### Tuning (environment variables)
+
+These are read from the plugin environment. The defaults keep the standard
+behaviour and match earlier versions.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CACHE_ROOT` | `/cache` | Directory used for all cache data (the mounted volume). |
+| `RSYNC_OPTS` | `-aHA` | Options passed to `rsync`. Use `-aH` on systems whose rsync lacks ACL support (for example the rsync bundled with macOS). |
+| `CACHE_LOCK_TIMEOUT` | `120` | Seconds to wait for the per-key lock before skipping the cache operation. |
