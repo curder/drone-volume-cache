@@ -4,7 +4,24 @@ set -e
 CACHE_ROOT="${CACHE_ROOT:-/cache}"
 RSYNC_OPTS="${RSYNC_OPTS:--aHA}"
 CACHE_LOCK_TIMEOUT="${CACHE_LOCK_TIMEOUT:-120}"
+CACHE_LOCK_STALE_SECONDS="${CACHE_LOCK_STALE_SECONDS:-1800}"
+CACHE_RESIDUE_MAX_AGE="${CACHE_RESIDUE_MAX_AGE:-86400}"
 COMPLETE_MARKER=".cache-complete"
+
+# A non numeric timeout would make the integer comparison below fail forever,
+# so fall back to the documented defaults instead of spinning.
+if ! [[ "$CACHE_LOCK_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$CACHE_LOCK_TIMEOUT" -lt 1 ]; then
+    echo "Invalid CACHE_LOCK_TIMEOUT '$CACHE_LOCK_TIMEOUT', falling back to 120!"
+    CACHE_LOCK_TIMEOUT=120
+fi
+if ! [[ "$CACHE_LOCK_STALE_SECONDS" =~ ^[0-9]+$ ]] || [ "$CACHE_LOCK_STALE_SECONDS" -lt 1 ]; then
+    echo "Invalid CACHE_LOCK_STALE_SECONDS '$CACHE_LOCK_STALE_SECONDS', falling back to 1800!"
+    CACHE_LOCK_STALE_SECONDS=1800
+fi
+if ! [[ "$CACHE_RESIDUE_MAX_AGE" =~ ^[0-9]+$ ]] || [ "$CACHE_RESIDUE_MAX_AGE" -lt 1 ]; then
+    echo "Invalid CACHE_RESIDUE_MAX_AGE '$CACHE_RESIDUE_MAX_AGE', falling back to 86400!"
+    CACHE_RESIDUE_MAX_AGE=86400
+fi
 
 if [ -z "$PLUGIN_MOUNT" ]; then
     echo "Specify folders to cache in the mount property! Plugin won't do anything!"
@@ -60,25 +77,95 @@ cleanup() {
         rm -rf "$TMP_DIR" 2>/dev/null || true
     fi
     if [ -n "$LOCK_DIR" ]; then
-        rm -rf "$LOCK_DIR" 2>/dev/null || true
-        # Drop now empty parent directories; rmdir only removes empty ones.
-        rmdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+        release_lock
     fi
     exit "$rc"
 }
 trap cleanup EXIT
 
-# mkdir based spin lock scoped to the cache path. Returns non zero on timeout so
-# the caller can fail open instead of blocking the deployment.
-acquire_lock() {
-    local lock_dir="$CACHE_ROOT/.locks/$CACHE_PATH.lock"
-    local waited=0
+# Release our lock, but only if we still own it. A slow build may have had its
+# lock reclaimed as stale and re-acquired by someone else; removing it then would
+# hand a second build the lock at the same time.
+release_lock() {
+    local lease_pid=""
 
-    if ! mkdir -p "$(dirname "$lock_dir")"; then
-        echo "Could not create cache lock directory '$lock_dir', skipping cache operation!"
+    [ -n "$LOCK_DIR" ] || return 0
+    if [ -f "$LOCK_DIR/lease" ]; then
+        lease_pid=$(sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' "$LOCK_DIR/lease" 2>/dev/null | head -n 1)
+    fi
+
+    if [ -n "$lease_pid" ] && [ "$lease_pid" != "$$" ]; then
+        echo "Cache lock '$LOCK_DIR' is now held by pid $lease_pid, leaving it alone!"
+        return 0
+    fi
+    # Parent directories are intentionally kept: removing them races with
+    # waiters that only recreate the immediate parent once.
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+
+# Portable file mtime in epoch seconds (GNU/busybox stat, then BSD stat).
+file_mtime() {
+    local value
+    if value=$(stat -c %Y "$1" 2>/dev/null); then
+        echo "$value"
+    elif value=$(stat -f %m "$1" 2>/dev/null); then
+        echo "$value"
+    else
         return 1
     fi
-    while ! mkdir "$lock_dir" 2>/dev/null; do
+}
+
+# Remove temp/backup directories left by builds that were killed before their
+# EXIT trap could run. Only entries older than CACHE_RESIDUE_MAX_AGE are touched
+# so a concurrently running build is never deleted.
+cleanup_residue() {
+    local parent base now entry mtime
+
+    parent=$(dirname "$CACHE_DIR")
+    base=$(basename "$CACHE_DIR")
+    [ -d "$parent" ] || return 0
+
+    now=$(date +%s)
+    for entry in "$parent/$base.tmp."* "$parent/$base.old."*; do
+        [ -e "$entry" ] || continue
+        mtime=$(file_mtime "$entry") || continue
+        if [ $((now - mtime)) -ge "$CACHE_RESIDUE_MAX_AGE" ]; then
+            echo "Removing stale cache residue '$entry'!"
+            rm -rf "$entry" 2>/dev/null || true
+        fi
+    done
+}
+
+# mkdir based spin lock scoped to the cache path. Returns non zero on timeout so
+# the caller can fail open instead of blocking the deployment. A lock directory
+# that has not been touched for CACHE_LOCK_STALE_SECONDS is considered orphaned
+# (for example a build that was SIGKILLed) and is reclaimed.
+acquire_lock() {
+    local lock_dir="$CACHE_ROOT/.locks/$CACHE_PATH.lock"
+    local lock_parent
+    local waited=0
+    local now mtime
+
+    lock_parent=$(dirname "$lock_dir")
+    while true; do
+        # The parent may have been removed by an older version or another
+        # cleanup; recreate it every round so waiters never get stuck.
+        if ! mkdir -p "$lock_parent"; then
+            echo "Could not create cache lock directory '$lock_parent', skipping cache operation!"
+            return 1
+        fi
+        if mkdir "$lock_dir" 2>/dev/null; then
+            break
+        fi
+
+        if now=$(date +%s) && mtime=$(file_mtime "$lock_dir"); then
+            if [ $((now - mtime)) -ge "$CACHE_LOCK_STALE_SECONDS" ]; then
+                echo "Removing stale cache lock '$lock_dir' (unchanged for $((now - mtime))s)!"
+                rm -rf "$lock_dir" 2>/dev/null || true
+                continue
+            fi
+        fi
+
         if [ "$waited" -ge "$CACHE_LOCK_TIMEOUT" ]; then
             echo "Could not acquire cache lock '$lock_dir' within ${CACHE_LOCK_TIMEOUT}s, skipping cache operation to avoid blocking the build!"
             return 1
@@ -86,7 +173,11 @@ acquire_lock() {
         sleep 1
         waited=$((waited + 1))
     done
+
     LOCK_DIR="$lock_dir"
+    # Lease file records who holds the lock; its mtime drives stale detection.
+    printf 'acquired=%s build=%s pid=%s\n' \
+        "$(date +%s)" "${DRONE_BUILD_NUMBER:-unknown}" "$$" > "$lock_dir/lease" 2>/dev/null || true
     return 0
 }
 
@@ -118,6 +209,7 @@ sync_source_to() {
 IFS=','; read -ra SOURCES <<< "$PLUGIN_MOUNT"
 if [[ -n "$PLUGIN_REBUILD" && "$PLUGIN_REBUILD" == "true" ]]; then
     acquire_lock || exit 0
+    cleanup_residue
 
     # Build into a temporary directory first and swap it in only once every
     # source has been copied, so a failed or interrupted rebuild can never
@@ -150,6 +242,7 @@ if [[ -n "$PLUGIN_REBUILD" && "$PLUGIN_REBUILD" == "true" ]]; then
     echo "Cache rebuild complete for $CACHE_PATH."
 elif [[ -n "$PLUGIN_RESTORE" && "$PLUGIN_RESTORE" == "true" ]]; then
     acquire_lock || exit 0
+    cleanup_residue
 
     # Clear existing cache if asked in commit message
     if [[ $DRONE_COMMIT_MESSAGE == *"[CLEAR CACHE]"* ]]; then

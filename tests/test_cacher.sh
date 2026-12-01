@@ -41,12 +41,51 @@ run_cacher() {
         DRONE_COMMIT_MESSAGE="${DRONE_COMMIT_MESSAGE:-}" \
         CACHE_ROOT="$CACHE" \
         RSYNC_OPTS="${RSYNC_OPTS:--aH}" \
-        CACHE_LOCK_TIMEOUT=5 \
+        CACHE_LOCK_TIMEOUT="${CACHE_LOCK_TIMEOUT:-5}" \
+        CACHE_LOCK_STALE_SECONDS="${CACHE_LOCK_STALE_SECONDS:-1800}" \
+        CACHE_RESIDUE_MAX_AGE="${CACHE_RESIDUE_MAX_AGE:-86400}" \
         PLUGIN_MOUNT="$mount" \
         PLUGIN_REBUILD="$rebuild" \
         PLUGIN_RESTORE="$restore" \
         PLUGIN_TTL="${PLUGIN_TTL:-}" \
         bash "$CACHER" )
+}
+
+# Same as run_cacher but execs cacher.sh, so the PID of a background
+# `( cd "$PROJ" && start_cacher ... ) &` is the cacher.sh process itself and can
+# be SIGKILLed to simulate an aborted build.
+start_cacher() {
+    local rebuild="$1" restore="$2" mount="$3"
+    exec env \
+        DRONE_REPO_OWNER=foo \
+        DRONE_REPO_NAME=bar \
+        DRONE_JOB_NUMBER=1 \
+        DRONE_BUILD_NUMBER="${DRONE_BUILD_NUMBER:-1}" \
+        DRONE_COMMIT_MESSAGE="${DRONE_COMMIT_MESSAGE:-}" \
+        CACHE_ROOT="$CACHE" \
+        RSYNC_OPTS="${RSYNC_OPTS:--aH}" \
+        CACHE_LOCK_TIMEOUT="${CACHE_LOCK_TIMEOUT:-5}" \
+        CACHE_LOCK_STALE_SECONDS="${CACHE_LOCK_STALE_SECONDS:-1800}" \
+        CACHE_RESIDUE_MAX_AGE="${CACHE_RESIDUE_MAX_AGE:-86400}" \
+        PLUGIN_MOUNT="$mount" \
+        PLUGIN_REBUILD="$rebuild" \
+        PLUGIN_RESTORE="$restore" \
+        PLUGIN_TTL="${PLUGIN_TTL:-}" \
+        bash "$CACHER"
+}
+
+# Wait until the per-key lock directory exists, up to ~5 seconds.
+wait_for_lock() {
+    local lock="$CACHE/.locks/foo/bar/1.lock"
+    local i=0
+    while [ "$i" -lt 50 ]; do
+        if [ -d "$lock" ]; then
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
 }
 
 # A fake rsync placed first in PATH. Fails when any argument mentions "bad",
@@ -75,6 +114,19 @@ make_slow_rsync() {
 #!/bin/bash
 sleep 1
 exec "$REAL_RSYNC" "\$@"
+EOF
+    chmod +x "$dir/rsync"
+    printf '%s' "$dir"
+}
+
+# A fake rsync that blocks, so a build can be SIGKILLed while holding the lock.
+make_hanging_rsync() {
+    local dir="$BASE/$1/bin"
+    mkdir -p "$dir"
+    cat > "$dir/rsync" <<'EOF'
+#!/bin/bash
+sleep 5
+exit 1
 EOF
     chmod +x "$dir/rsync"
     printf '%s' "$dir"
@@ -207,6 +259,84 @@ echo "one" > "$PROJ/node_modules/f1.js"
       PLUGIN_CACHE_KEY="DRONE_REPO_OWNER,DRONE_REPO_NAME,DRONE_BRANCH" \
       bash "$CACHER" >/dev/null )
 check "cache_key controls the cache path" test -f "$CACHE/foo/bar/master/.cache-complete"
+
+# ---------------------------------------------------------------------------
+echo "# f1. a SIGKILLed build leaves a lock that is reclaimed when stale"
+new_case f1
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+HANG_BIN=$(make_hanging_rsync f1)
+
+ORIG_PATH="$PATH"
+export PATH="$HANG_BIN:$PATH"
+( cd "$PROJ" && start_cacher true "" "./node_modules" ) >/dev/null 2>&1 &
+CACHE_PID=$!
+export PATH="$ORIG_PATH"
+if wait_for_lock; then ok "killed build took the lock"; else bad "killed build took the lock"; fi
+kill -9 "$CACHE_PID" 2>/dev/null
+wait "$CACHE_PID" 2>/dev/null
+check "lock is left behind after SIGKILL" test -d "$CACHE/.locks/foo/bar/1.lock"
+
+sleep 2
+export CACHE_LOCK_STALE_SECONDS=1
+run_cacher true "" "./node_modules" >/dev/null
+unset CACHE_LOCK_STALE_SECONDS
+check "stale lock is reclaimed and rebuild succeeds" test -f "$CACHE/foo/bar/1/.cache-complete"
+check "stale lock directory is gone" test ! -d "$CACHE/.locks/foo/bar/1.lock"
+
+# ---------------------------------------------------------------------------
+echo "# f2. a waiter acquires the lock as soon as the holder releases it"
+new_case f2
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+SLOW_BIN=$(make_slow_rsync f2)
+
+export PATH="$SLOW_BIN:$PATH"
+( cd "$PROJ" && start_cacher true "" "./node_modules" ) >/dev/null 2>&1 &
+HOLDER=$!
+if wait_for_lock; then ok "holder took the lock"; else bad "holder took the lock"; fi
+
+export CACHE_LOCK_TIMEOUT=10
+run_cacher true "" "./node_modules" >/dev/null 2>&1
+WAITER_RC=$?
+unset CACHE_LOCK_TIMEOUT
+export PATH="$ORIG_PATH"
+
+wait "$HOLDER" 2>/dev/null
+check "waiter acquired the lock and completed" test "$WAITER_RC" -eq 0
+check "cache is complete after serialized builds" test -f "$CACHE/foo/bar/1/.cache-complete"
+
+# ---------------------------------------------------------------------------
+echo "# f3. a non numeric lock timeout does not hang"
+new_case f3
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+mkdir -p "$CACHE/.locks/foo/bar/1.lock"
+touch -t 202001010000 "$CACHE/.locks/foo/bar/1.lock"
+
+export CACHE_LOCK_TIMEOUT=abc
+export CACHE_LOCK_STALE_SECONDS=1
+OUT=$(run_cacher true "" "./node_modules" 2>&1)
+unset CACHE_LOCK_TIMEOUT CACHE_LOCK_STALE_SECONDS
+# shellcheck disable=SC2016
+check "invalid timeout prints a warning" \
+    bash -c 'printf "%s" "$1" | grep -q "Invalid CACHE_LOCK_TIMEOUT"' _ "$OUT"
+check "invalid timeout still finishes and rebuilds" test -f "$CACHE/foo/bar/1/.cache-complete"
+
+# ---------------------------------------------------------------------------
+echo "# f4. stale temp/backup dirs from killed builds are cleaned up"
+new_case f4
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+mkdir -p "$CACHE/foo/bar/1.tmp.999.123" "$CACHE/foo/bar/1.old.456"
+touch -t 202001010000 "$CACHE/foo/bar/1.tmp.999.123" "$CACHE/foo/bar/1.old.456"
+
+export CACHE_RESIDUE_MAX_AGE=1
+run_cacher true "" "./node_modules" >/dev/null
+unset CACHE_RESIDUE_MAX_AGE
+check "stale temp dir is removed" test ! -d "$CACHE/foo/bar/1.tmp.999.123"
+check "stale backup dir is removed" test ! -d "$CACHE/foo/bar/1.old.456"
+check "rebuild still succeeds after residue cleanup" test -f "$CACHE/foo/bar/1/.cache-complete"
 
 # ---------------------------------------------------------------------------
 echo
