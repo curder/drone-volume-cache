@@ -35,8 +35,9 @@ docker run --rm \
 A cache is only restored when a previous rebuild completed it (marked with
 `.cache-complete`). Rebuilds are written to a temporary directory and swapped in
 atomically, and a per-key lock keeps concurrent builds from corrupting each other.
-If the lock cannot be acquired in time the plugin skips the cache operation instead
-of blocking the build. After upgrading from a version without the marker, the first
+A lock left behind by a killed build is reclaimed once it goes stale, and if the
+lock cannot be acquired in time the plugin skips the cache operation instead of
+blocking the build. After upgrading from a version without the marker, the first
 restore is a cold build. See [the docs](DOCS.md) for details.
 
 ## Mirrors

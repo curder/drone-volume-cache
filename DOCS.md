@@ -124,6 +124,13 @@ The plugin never lets a build read a cache folder that is still being written:
   build holds the lock for the same cache key, the plugin waits up to 120 seconds.
   If it still cannot acquire the lock, it logs a message and skips the cache
   operation (fail open), so a stuck build never blocks the deployment.
+  The lock directory holds a `lease` file; if it has not been touched for
+  `CACHE_LOCK_STALE_SECONDS` (default 30 minutes) it is treated as orphaned - for
+  example a build that was killed with SIGKILL - and is reclaimed automatically.
+  Lock parent directories are kept after release so waiters never get stuck.
+- **Leftovers** - temporary (`*.tmp.*`) and backup (`*.old.*`) directories left by
+  killed builds are removed once they are older than `CACHE_RESIDUE_MAX_AGE`
+  (default 24 hours), as soon as a build acquires the lock.
 - **Concurrency** - thanks to the lock and the marker, two builds for the same key
   either serialize or one skips; a partially written cache is never restored.
 
@@ -137,3 +144,5 @@ behaviour and match earlier versions.
 | `CACHE_ROOT` | `/cache` | Directory used for all cache data (the mounted volume). |
 | `RSYNC_OPTS` | `-aHA` | Options passed to `rsync`. Use `-aH` on systems whose rsync lacks ACL support (for example the rsync bundled with macOS). |
 | `CACHE_LOCK_TIMEOUT` | `120` | Seconds to wait for the per-key lock before skipping the cache operation. |
+| `CACHE_LOCK_STALE_SECONDS` | `1800` | A lock directory untouched for this long is treated as orphaned and reclaimed. |
+| `CACHE_RESIDUE_MAX_AGE` | `86400` | Leftover `*.tmp.*` / `*.old.*` directories older than this (seconds) are removed when a build takes the lock. |
