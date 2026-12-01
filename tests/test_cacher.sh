@@ -125,7 +125,7 @@ make_hanging_rsync() {
     mkdir -p "$dir"
     cat > "$dir/rsync" <<'EOF'
 #!/bin/bash
-sleep 5
+sleep 2
 exit 1
 EOF
     chmod +x "$dir/rsync"
@@ -337,6 +337,65 @@ unset CACHE_RESIDUE_MAX_AGE
 check "stale temp dir is removed" test ! -d "$CACHE/foo/bar/1.tmp.999.123"
 check "stale backup dir is removed" test ! -d "$CACHE/foo/bar/1.old.456"
 check "rebuild still succeeds after residue cleanup" test -f "$CACHE/foo/bar/1/.cache-complete"
+
+# ---------------------------------------------------------------------------
+echo "# g1. release only removes a lock whose lease matches this run"
+new_case g1
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+HANG_BIN=$(make_hanging_rsync g1)
+
+ORIG_PATH="$PATH"
+export PATH="$HANG_BIN:$PATH"
+( cd "$PROJ" && start_cacher true "" "./node_modules" ) >/dev/null 2>&1 &
+CACHE_PID=$!
+export PATH="$ORIG_PATH"
+if wait_for_lock; then ok "holder took the lock"; else bad "holder took the lock"; fi
+# Same pid as the holder but a different build/token, as if the lock had already
+# been reclaimed and re-acquired by another container with the same pid.
+printf 'acquired=1 build=other pid=%s token=other\n' "$CACHE_PID" > "$CACHE/.locks/foo/bar/1.lock/lease"
+wait "$CACHE_PID" 2>/dev/null
+check "release keeps a lock whose lease does not match" test -d "$CACHE/.locks/foo/bar/1.lock"
+
+# ---------------------------------------------------------------------------
+echo "# g2. concurrent stale reclaim leaves exactly one lock owner"
+new_case g2
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+mkdir -p "$CACHE/.locks/foo/bar/1.lock"
+touch -t 202001010000 "$CACHE/.locks/foo/bar/1.lock"
+
+export CACHE_LOCK_STALE_SECONDS=1
+export CACHE_LOCK_TIMEOUT=10
+run_cacher true "" "./node_modules" >/dev/null 2>&1 &
+W1=$!
+run_cacher true "" "./node_modules" >/dev/null 2>&1 &
+W2=$!
+wait "$W1"; G2R1=$?
+wait "$W2"; G2R2=$?
+unset CACHE_LOCK_STALE_SECONDS CACHE_LOCK_TIMEOUT
+check "first concurrent reclaimer completed" test "$G2R1" -eq 0
+check "second concurrent reclaimer completed" test "$G2R2" -eq 0
+check "cache is complete after concurrent reclaim" test -f "$CACHE/foo/bar/1/.cache-complete"
+check "no stale lock dirs left behind" \
+    bash -c "! ls -d '$CACHE/.locks/foo/bar/'*.stale.* 2>/dev/null | grep -q ."
+
+# ---------------------------------------------------------------------------
+echo "# g3. a leading-zero timeout is not read as octal"
+new_case g3
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+mkdir -p "$CACHE/.locks/foo/bar/1.lock"
+touch -t 202001010000 "$CACHE/.locks/foo/bar/1.lock"
+
+export CACHE_LOCK_TIMEOUT=08
+export CACHE_LOCK_STALE_SECONDS=1
+G3_OUT=$(run_cacher true "" "./node_modules" 2>&1)
+unset CACHE_LOCK_TIMEOUT CACHE_LOCK_STALE_SECONDS
+check "leading-zero timeout completes" test -f "$CACHE/foo/bar/1/.cache-complete"
+# shellcheck disable=SC2016
+check "leading-zero timeout has no octal error" \
+    bash -c '! printf "%s" "$1" | grep -qi "value too great"' _ "$G3_OUT"
 
 # ---------------------------------------------------------------------------
 echo
