@@ -32,6 +32,24 @@ CACHE_LOCK_TIMEOUT=$(normalize_positive_int CACHE_LOCK_TIMEOUT "$CACHE_LOCK_TIME
 CACHE_LOCK_STALE_SECONDS=$(normalize_positive_int CACHE_LOCK_STALE_SECONDS "$CACHE_LOCK_STALE_SECONDS" 1800)
 CACHE_RESIDUE_MAX_AGE=$(normalize_positive_int CACHE_RESIDUE_MAX_AGE "$CACHE_RESIDUE_MAX_AGE" 86400)
 
+# Trim trailing slashes from CACHE_ROOT so joining it with CACHE_PATH never
+# yields a double slash. A root of "/" is kept as is.
+while [[ "$CACHE_ROOT" == */ && "$CACHE_ROOT" != "/" ]]; do
+    CACHE_ROOT="${CACHE_ROOT%/}"
+done
+
+# Normalise a cache path into a relative key: collapse duplicate slashes and
+# strip leading/trailing ones. A trailing slash would make CACHE_DIR end in "/",
+# placing the .tmp/.old sibling directories inside the cache itself and breaking
+# the atomic swap with "Invalid argument".
+normalize_cache_path() {
+    local path
+    path=$(printf '%s' "$1" | tr -s '/')
+    path="${path#/}"
+    path="${path%/}"
+    printf '%s' "$path"
+}
+
 if [ -z "$PLUGIN_MOUNT" ]; then
     echo "Specify folders to cache in the mount property! Plugin won't do anything!"
     exit 0
@@ -42,7 +60,11 @@ if [[ $DRONE_COMMIT_MESSAGE == *"[NO CACHE]"* ]]; then
     exit 0
 fi
 
-CACHE_PATH="$DRONE_REPO_OWNER/$DRONE_REPO_NAME/$DRONE_JOB_NUMBER"
+# A blank DRONE_JOB_NUMBER (a pipeline can define it yet leave it empty) would
+# collapse the default key to owner/repo and make every branch share one cache.
+# Fall back to the branch, then to a literal default.
+CACHE_KEY_PART="${DRONE_JOB_NUMBER:-${DRONE_BRANCH:-default}}"
+CACHE_PATH="$DRONE_REPO_OWNER/$DRONE_REPO_NAME/$CACHE_KEY_PART"
 if [[ -n "$PLUGIN_CACHE_KEY" ]]; then
     function join_by { local IFS="$1"; shift; echo "$*"; }
     IFS=','; read -ra CACHE_PATH_VARS <<< "$PLUGIN_CACHE_KEY"
@@ -68,6 +90,12 @@ if [[ -e ".cache_key" ]]; then
     else
         CACHE_PATH=$(echo "$CACHE_PATH" | md5sum | cut -d ' ' -f 1)
     fi
+fi
+
+CACHE_PATH=$(normalize_cache_path "$CACHE_PATH")
+if [[ -z "$CACHE_PATH" ]]; then
+    echo "Warning! Cache path is empty after normalisation, falling back to 'default'!"
+    CACHE_PATH="default"
 fi
 
 CACHE_DIR="$CACHE_ROOT/$CACHE_PATH"

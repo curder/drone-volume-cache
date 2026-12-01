@@ -30,13 +30,16 @@ new_case() {
 }
 
 # Run cacher.sh with the given rebuild/restore flags and mount config.
+# DRONE_JOB_NUMBER/DRONE_BRANCH are pass-through when set (use - instead of :-
+# so an explicitly empty job number reaches the script).
 run_cacher() {
     local rebuild="$1" restore="$2" mount="$3"
     ( cd "$PROJ" &&
       env \
         DRONE_REPO_OWNER=foo \
         DRONE_REPO_NAME=bar \
-        DRONE_JOB_NUMBER=1 \
+        DRONE_JOB_NUMBER="${DRONE_JOB_NUMBER-1}" \
+        DRONE_BRANCH="${DRONE_BRANCH:-}" \
         DRONE_BUILD_NUMBER="${DRONE_BUILD_NUMBER:-1}" \
         DRONE_COMMIT_MESSAGE="${DRONE_COMMIT_MESSAGE:-}" \
         CACHE_ROOT="$CACHE" \
@@ -48,6 +51,8 @@ run_cacher() {
         PLUGIN_REBUILD="$rebuild" \
         PLUGIN_RESTORE="$restore" \
         PLUGIN_TTL="${PLUGIN_TTL:-}" \
+        PLUGIN_CACHE_KEY="${PLUGIN_CACHE_KEY:-}" \
+        PLUGIN_CACHE_KEY_DISABLE_SANITIZE="${PLUGIN_CACHE_KEY_DISABLE_SANITIZE:-}" \
         bash "$CACHER" )
 }
 
@@ -59,7 +64,8 @@ start_cacher() {
     exec env \
         DRONE_REPO_OWNER=foo \
         DRONE_REPO_NAME=bar \
-        DRONE_JOB_NUMBER=1 \
+        DRONE_JOB_NUMBER="${DRONE_JOB_NUMBER-1}" \
+        DRONE_BRANCH="${DRONE_BRANCH:-}" \
         DRONE_BUILD_NUMBER="${DRONE_BUILD_NUMBER:-1}" \
         DRONE_COMMIT_MESSAGE="${DRONE_COMMIT_MESSAGE:-}" \
         CACHE_ROOT="$CACHE" \
@@ -71,6 +77,8 @@ start_cacher() {
         PLUGIN_REBUILD="$rebuild" \
         PLUGIN_RESTORE="$restore" \
         PLUGIN_TTL="${PLUGIN_TTL:-}" \
+        PLUGIN_CACHE_KEY="${PLUGIN_CACHE_KEY:-}" \
+        PLUGIN_CACHE_KEY_DISABLE_SANITIZE="${PLUGIN_CACHE_KEY_DISABLE_SANITIZE:-}" \
         bash "$CACHER"
 }
 
@@ -396,6 +404,56 @@ check "leading-zero timeout completes" test -f "$CACHE/foo/bar/1/.cache-complete
 # shellcheck disable=SC2016
 check "leading-zero timeout has no octal error" \
     bash -c '! printf "%s" "$1" | grep -qi "value too great"' _ "$G3_OUT"
+
+# ---------------------------------------------------------------------------
+echo "# h1. a blank DRONE_JOB_NUMBER still rebuilds and restores"
+new_case h1
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+H1_OUT=$(DRONE_JOB_NUMBER="" run_cacher true "" "./node_modules" 2>&1)
+H1_RC=$?
+check "blank job number rebuild succeeds" test "$H1_RC" -eq 0
+check "blank job number rebuild has no Invalid argument" \
+    bash -c '! printf "%s" "$1" | grep -q "Invalid argument"' _ "$H1_OUT"
+check "blank job number falls back to the default key" \
+    test -f "$CACHE/foo/bar/default/.cache-complete"
+check "blank job number does not cache at the owner/repo root" \
+    test ! -e "$CACHE/foo/bar/.cache-complete"
+check "blank job number keeps files" test -f "$CACHE/foo/bar/default/node_modules/f1.js"
+
+rm -rf "$PROJ/node_modules"
+DRONE_JOB_NUMBER="" run_cacher "" true "./node_modules" >/dev/null
+check "blank job number restore succeeds" test -f "$PROJ/node_modules/f1.js"
+
+# ---------------------------------------------------------------------------
+echo "# h2. a blank DRONE_JOB_NUMBER falls back to the branch"
+new_case h2
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+DRONE_JOB_NUMBER="" DRONE_BRANCH="feature-x" run_cacher true "" "./node_modules" >/dev/null
+check "blank job number uses the branch as key" \
+    test -f "$CACHE/foo/bar/feature-x/.cache-complete"
+
+# ---------------------------------------------------------------------------
+echo "# h3. leading/trailing and duplicate slashes in the cache key are normalised"
+new_case h3
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+printf '/lead//mid/trail/\n' > "$PROJ/.cache_key"
+H3_OUT=$(PLUGIN_CACHE_KEY_DISABLE_SANITIZE=true run_cacher true "" "./node_modules" 2>&1)
+H3_RC=$?
+check "slashy cache key rebuild succeeds" test "$H3_RC" -eq 0
+check "slashy cache key rebuild has no Invalid argument" \
+    bash -c '! printf "%s" "$1" | grep -q "Invalid argument"' _ "$H3_OUT"
+check "slashy cache key is trimmed and collapsed" \
+    test -f "$CACHE/lead/mid/trail/.cache-complete"
+check "slashy cache key keeps files" test -f "$CACHE/lead/mid/trail/node_modules/f1.js"
+check "slashy cache key leaves no temp/backup residue" \
+    bash -c "! ls -d '$CACHE/lead/mid/'*.tmp.* '$CACHE/lead/mid/'*.old.* 2>/dev/null | grep -q ."
+
+rm -rf "$PROJ/node_modules"
+PLUGIN_CACHE_KEY_DISABLE_SANITIZE=true run_cacher "" true "./node_modules" >/dev/null
+check "slashy cache key restore succeeds" test -f "$PROJ/node_modules/f1.js"
 
 # ---------------------------------------------------------------------------
 echo
