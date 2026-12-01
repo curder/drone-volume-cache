@@ -1,0 +1,216 @@
+#!/bin/bash
+# shellcheck disable=SC2030,SC2031  # PATH changes inside ( ... ) are intentional
+# Local regression tests for cacher.sh.
+#
+# Runs against the real rsync of this machine. On macOS the bundled rsync is
+# openrsync and does not support -A (ACLs), so tests pass RSYNC_OPTS=-aH.
+# Usage: bash tests/test_cacher.sh
+set -u
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+CACHER="$HERE/../cacher.sh"
+REAL_RSYNC=$(command -v rsync)
+BASE=$(mktemp -d)
+trap 'rm -rf "$BASE"' EXIT
+
+PASS=0
+FAIL=0
+ok()   { printf 'ok   - %s\n' "$1"; PASS=$((PASS + 1)); }
+bad()  { printf 'FAIL - %s\n' "$1"; FAIL=$((FAIL + 1)); }
+check() { # check <description> <command...>
+    local description="$1"; shift
+    if "$@" >/dev/null 2>&1; then ok "$description"; else bad "$description"; fi
+}
+
+# Create an isolated project + cache root for one case.
+new_case() {
+    PROJ="$BASE/$1/proj"
+    CACHE="$BASE/$1/cache"
+    mkdir -p "$PROJ" "$CACHE"
+}
+
+# Run cacher.sh with the given rebuild/restore flags and mount config.
+run_cacher() {
+    local rebuild="$1" restore="$2" mount="$3"
+    ( cd "$PROJ" &&
+      env \
+        DRONE_REPO_OWNER=foo \
+        DRONE_REPO_NAME=bar \
+        DRONE_JOB_NUMBER=1 \
+        DRONE_BUILD_NUMBER="${DRONE_BUILD_NUMBER:-1}" \
+        DRONE_COMMIT_MESSAGE="${DRONE_COMMIT_MESSAGE:-}" \
+        CACHE_ROOT="$CACHE" \
+        RSYNC_OPTS="${RSYNC_OPTS:--aH}" \
+        CACHE_LOCK_TIMEOUT=5 \
+        PLUGIN_MOUNT="$mount" \
+        PLUGIN_REBUILD="$rebuild" \
+        PLUGIN_RESTORE="$restore" \
+        PLUGIN_TTL="${PLUGIN_TTL:-}" \
+        bash "$CACHER" )
+}
+
+# A fake rsync placed first in PATH. Fails when any argument mentions "bad",
+# otherwise defers to the real rsync. Used to simulate a mid-rebuild failure.
+make_failing_rsync() {
+    local dir="$BASE/$1/bin"
+    mkdir -p "$dir"
+    cat > "$dir/rsync" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+    case "\$arg" in
+        *bad*) echo "injected rsync failure" >&2; exit 1 ;;
+    esac
+done
+exec "$REAL_RSYNC" "\$@"
+EOF
+    chmod +x "$dir/rsync"
+    printf '%s' "$dir"
+}
+
+# A fake rsync that is slow, so two runs overlap on the lock.
+make_slow_rsync() {
+    local dir="$BASE/$1/bin"
+    mkdir -p "$dir"
+    cat > "$dir/rsync" <<EOF
+#!/bin/bash
+sleep 1
+exec "$REAL_RSYNC" "\$@"
+EOF
+    chmod +x "$dir/rsync"
+    printf '%s' "$dir"
+}
+
+# ---------------------------------------------------------------------------
+echo "# a. zero byte files survive rebuild and restore"
+new_case a
+mkdir -p "$PROJ/node_modules/nuxt/dist/app/types"
+: > "$PROJ/node_modules/nuxt/dist/app/types/augments.js"
+echo "module.exports = {}" > "$PROJ/node_modules/index.js"
+
+run_cacher true "" "./node_modules" >/dev/null
+check "rebuild writes .cache-complete" test -f "$CACHE/foo/bar/1/.cache-complete"
+check "rebuild keeps zero byte file" test -f "$CACHE/foo/bar/1/node_modules/nuxt/dist/app/types/augments.js"
+check "cached zero byte file is empty" test ! -s "$CACHE/foo/bar/1/node_modules/nuxt/dist/app/types/augments.js"
+
+rm -rf "$PROJ/node_modules"
+run_cacher "" true "./node_modules" >/dev/null
+check "restore recreates zero byte file" test -f "$PROJ/node_modules/nuxt/dist/app/types/augments.js"
+check "restored zero byte file is empty" test ! -s "$PROJ/node_modules/nuxt/dist/app/types/augments.js"
+check "restore recreates other files" test -f "$PROJ/node_modules/index.js"
+
+# ---------------------------------------------------------------------------
+echo "# b. failed rebuild keeps the previous cache and cleans its temp dir"
+new_case b
+mkdir -p "$PROJ/good"
+echo "old" > "$PROJ/good/old.txt"
+run_cacher true "" "./good" >/dev/null
+check "baseline cache exists" test -f "$CACHE/foo/bar/1/good/old.txt"
+
+echo "new" > "$PROJ/good/new.txt"
+mkdir -p "$PROJ/bad"
+echo "bad" > "$PROJ/bad/file.txt"
+FAKE_BIN=$(make_failing_rsync b)
+
+if ( export PATH="$FAKE_BIN:$PATH"; run_cacher true "" "./good,./bad" >/dev/null 2>&1 ); then
+    RC=0
+else
+    RC=$?
+fi
+check "failed rebuild exits non zero" test "$RC" -ne 0
+check "previous cache content survives" test -f "$CACHE/foo/bar/1/good/old.txt"
+check "previous cache marker survives" test -f "$CACHE/foo/bar/1/.cache-complete"
+check "new content did not leak into old cache" test ! -f "$CACHE/foo/bar/1/good/new.txt"
+check "temporary build dir was cleaned up" \
+    bash -c "! ls -d '$CACHE/foo/bar/'*.tmp.* 2>/dev/null | grep -q ."
+
+# ---------------------------------------------------------------------------
+echo "# c. a cache without the completion marker is treated as empty"
+new_case c
+mkdir -p "$CACHE/foo/bar/1/node_modules"
+echo "stale" > "$CACHE/foo/bar/1/node_modules/stale.js"
+mkdir -p "$PROJ/node_modules"
+
+run_cacher "" true "./node_modules" >/dev/null
+check "restore without marker does not run" test ! -f "$PROJ/node_modules/stale.js"
+
+# ---------------------------------------------------------------------------
+echo "# d. concurrent runs on the same key do not corrupt the cache"
+new_case d
+mkdir -p "$PROJ/node_modules"
+echo "one"   > "$PROJ/node_modules/f1.js"
+echo "two"   > "$PROJ/node_modules/f2.js"
+echo "three" > "$PROJ/node_modules/f3.js"
+SLOW_BIN=$(make_slow_rsync d)
+
+(
+    export PATH="$SLOW_BIN:$PATH"
+    DRONE_BUILD_NUMBER=1 run_cacher true "" "./node_modules" >/dev/null
+) &
+P1=$!
+(
+    export PATH="$SLOW_BIN:$PATH"
+    DRONE_BUILD_NUMBER=2 run_cacher true "" "./node_modules" >/dev/null
+) &
+P2=$!
+wait "$P1"; R1=$?
+wait "$P2"; R2=$?
+
+check "first concurrent rebuild succeeded" test "$R1" -eq 0
+check "second concurrent rebuild succeeded" test "$R2" -eq 0
+check "cache is complete after concurrency" test -f "$CACHE/foo/bar/1/.cache-complete"
+check "cache content is intact after concurrency" test -f "$CACHE/foo/bar/1/node_modules/f3.js"
+check "no temp or backup dirs left behind" \
+    bash -c "! ls -d '$CACHE/foo/bar/'*.tmp.* '$CACHE/foo/bar/'*.old.* 2>/dev/null | grep -q ."
+
+# ---------------------------------------------------------------------------
+echo "# e. existing behaviours are unchanged"
+# [NO CACHE]
+new_case e1
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+DRONE_COMMIT_MESSAGE="[NO CACHE] do not cache" run_cacher true "" "./node_modules" >/dev/null
+check "[NO CACHE] skips rebuild" test ! -d "$CACHE/foo/bar/1"
+
+# [CLEAR CACHE]
+new_case e2
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+run_cacher true "" "./node_modules" >/dev/null
+check "cache exists before clear" test -d "$CACHE/foo/bar/1"
+DRONE_COMMIT_MESSAGE="[CLEAR CACHE] wipe it" run_cacher "" true "./node_modules" >/dev/null
+check "[CLEAR CACHE] removes the cache folder" test ! -d "$CACHE/foo/bar/1"
+
+# TTL: fresh files must be kept
+new_case e3
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+run_cacher true "" "./node_modules" >/dev/null
+PLUGIN_TTL=7 run_cacher "" true "./node_modules" >/dev/null
+check "TTL keeps fresh files" test -f "$PROJ/node_modules/f1.js"
+
+# TTL: invalid value is ignored, restore still works
+new_case e4
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+run_cacher true "" "./node_modules" >/dev/null
+PLUGIN_TTL="nope" run_cacher "" true "./node_modules" >/dev/null
+check "invalid TTL does not break restore" test -f "$PROJ/node_modules/f1.js"
+
+# cache_key
+new_case e5
+mkdir -p "$PROJ/node_modules"
+echo "one" > "$PROJ/node_modules/f1.js"
+( cd "$PROJ" &&
+  env DRONE_REPO_OWNER=foo DRONE_REPO_NAME=bar DRONE_JOB_NUMBER=1 DRONE_BRANCH=master \
+      DRONE_BUILD_NUMBER=1 CACHE_ROOT="$CACHE" RSYNC_OPTS="-aH" CACHE_LOCK_TIMEOUT=5 \
+      PLUGIN_MOUNT="./node_modules" PLUGIN_REBUILD=true PLUGIN_RESTORE= \
+      PLUGIN_CACHE_KEY="DRONE_REPO_OWNER,DRONE_REPO_NAME,DRONE_BRANCH" \
+      bash "$CACHER" >/dev/null )
+check "cache_key controls the cache path" test -f "$CACHE/foo/bar/master/.cache-complete"
+
+# ---------------------------------------------------------------------------
+echo
+echo "passed: $PASS, failed: $FAIL"
+if [ "$FAIL" -ne 0 ]; then
+    exit 1
+fi
